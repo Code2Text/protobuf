@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 #include "absl/base/nullability.h"
 #include "absl/log/absl_check.h"
+#include "absl/log/absl_log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/strings/ascii.h"
@@ -24,11 +25,14 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "json/reader.h"
+#include "json/value.h"
 #include "conformance/binary_wireformat.h"
 #include "conformance/conformance.pb.h"
 #include "conformance/global_test_environment.h"
 #include "conformance/testee.h"
 #include "google/protobuf/descriptor.h"
+#include "google/protobuf/json/json.h"
 #include "google/protobuf/message.h"
 #include "google/protobuf/port.h"
 #include "google/protobuf/text_format.h"
@@ -272,7 +276,7 @@ std::string UnparseableMessage(WireFormat format) {
 
 // Parses the payload of `result` (according to its requested output format)
 // into a message of type `type`.  Returns null and sets `failure_message` if
-// the payload is invalid or the format isn't supported.
+// the payload is invalid.
 std::unique_ptr<Message> ParsePayload(const TestResult& result,
                                       const Descriptor* type,
                                       std::string& failure_message) {
@@ -297,16 +301,28 @@ std::unique_ptr<Message> ParsePayload(const TestResult& result,
       }
       return message;
     }
-    case ::conformance::JSON:
+    case ::conformance::JSON: {
+      // Decoded with the default json::ParseOptions, which is effectively what
+      // the legacy runner did.
+      // TODO: Set allow_legacy_nonconformant_behavior = false
+      // once the failures that surfaces have been triaged across languages.
+      absl::Status status = json::JsonStringToMessage(
+          result.response().json_payload(), message.get());
+      if (!status.ok()) {
+        ABSL_LOG(INFO) << "JSON output of " << result.name()
+                       << " is unparseable: " << status;
+        failure_message = UnparseableMessage(result.format());
+        return nullptr;
+      }
+      return message;
+    }
     case ::conformance::JSPB:
     case ::conformance::UNSPECIFIED:
     default:
-      // TODO: b/410122158 - Support JSON once the JSON suite is migrated.
-      failure_message = absl::StrCat(
-          "WhenParsed is not supported for ", WireFormat_Name(result.format()),
-          " output; use RawPayload() to match the raw JSON text until JSON "
-          "matching is migrated to gtest (b/410122158).");
-      return nullptr;
+      // PayloadMatcher only calls ParsePayload() once the response carries
+      // the payload the test asked for, and tests can only ask for PROTOBUF,
+      // TEXT_FORMAT or JSON output.
+      google::protobuf::internal::Unreachable();
   }
 }
 
@@ -343,6 +359,11 @@ class PayloadMatcher {
   PayloadMatcher(const PayloadMatcher&) = default;
   PayloadMatcher& operator=(const PayloadMatcher&) = default;
 
+  // Check-fails when the matcher cannot be used on the test that produced
+  // `result`.  Runs before the response is examined, so misuse is caught even
+  // when the testee fails.
+  virtual void CheckPreconditions(const TestResult& /*result*/) const {}
+
   // Compares the payload of `result`, which is guaranteed to hold a payload of
   // the format the test requested.  Returns true on a match; otherwise the
   // explanation written to `listener` becomes the failure message recorded in
@@ -357,6 +378,7 @@ class PayloadMatcher {
 bool PayloadMatcher::MatchAndExplain(
     const YieldedResult& yielded,
     testing::MatchResultListener* listener) const {
+  CheckPreconditions(yielded.result());
   const TestResult& result = yielded.result();
   const ConformanceResponse& response = result.response();
   switch (response.result_case()) {
@@ -442,6 +464,53 @@ void WhenParsedMatcher::DescribeInnerTo(std::ostream* os, bool negation) const {
   *os << ", " << testing::DescribeMatcher<const Message&>(matcher_, negation);
 }
 
+// Implements TextPayload().
+class TextPayloadMatcher : public PayloadMatcher {
+ public:
+  explicit TextPayloadMatcher(testing::Matcher<absl::string_view> matcher)
+      : matcher_(std::move(matcher)) {}
+
+ private:
+  void CheckPreconditions(const TestResult& result) const override {
+    ABSL_CHECK(result.format() == ::conformance::TEXT_FORMAT)
+        << "TextPayload() needs TEXT_FORMAT output, but test \""
+        << result.name() << "\" asked for " << WireFormat_Name(result.format())
+        << " output.";
+  }
+
+  bool MatchPayload(const TestResult& result,
+                    testing::MatchResultListener* listener) const override;
+  void DescribeInnerTo(std::ostream* os, bool negation) const override;
+
+  testing::Matcher<absl::string_view> matcher_;
+};
+
+bool TextPayloadMatcher::MatchPayload(
+    const TestResult& result, testing::MatchResultListener* listener) const {
+  absl::string_view payload = result.response().text_payload();
+  testing::StringMatchResultListener inner_listener;
+  if (matcher_.MatchAndExplain(payload, &inner_listener)) {
+    *listener << inner_listener.str();
+    return true;
+  }
+  if (inner_listener.str().empty()) {
+    std::string display_payload(payload);
+    TruncateDebugPayload(display_payload);
+    *listener << "Expect: TEXT_FORMAT payload "
+              << testing::DescribeMatcher<absl::string_view>(matcher_)
+              << ", but got: \"" << absl::CEscape(display_payload) << "\"";
+  } else {
+    *listener << inner_listener.str();
+  }
+  return false;
+}
+
+void TextPayloadMatcher::DescribeInnerTo(std::ostream* os,
+                                         bool negation) const {
+  *os << "TEXT_FORMAT payload "
+      << testing::DescribeMatcher<absl::string_view>(matcher_, negation);
+}
+
 // Implements RawPayload().
 class RawPayloadMatcher : public PayloadMatcher {
  public:
@@ -479,6 +548,66 @@ bool RawPayloadMatcher::MatchPayload(
   *listener << "Output was not equivalent to reference message: Expect: "
             << ToOctString(expected_) << ", but got: " << ToOctString(actual);
   return false;
+}
+
+// Implements JsonPayload().
+class JsonPayloadMatcher : public PayloadMatcher {
+ public:
+  explicit JsonPayloadMatcher(testing::Matcher<const Json::Value&> matcher)
+      : matcher_(std::move(matcher)) {}
+
+ private:
+  void CheckPreconditions(const TestResult& result) const override {
+    ABSL_CHECK(result.format() == ::conformance::JSON)
+        << "JsonPayload() needs JSON output, but test \"" << result.name()
+        << "\" asked for " << WireFormat_Name(result.format()) << " output.";
+  }
+
+  bool MatchPayload(const TestResult& result,
+                    testing::MatchResultListener* listener) const override;
+  void DescribeInnerTo(std::ostream* os, bool negation) const override;
+
+  testing::Matcher<const Json::Value&> matcher_;
+};
+
+bool JsonPayloadMatcher::MatchPayload(
+    const TestResult& result, testing::MatchResultListener* listener) const {
+  const std::string& payload = result.response().json_payload();
+  Json::CharReaderBuilder builder;
+  // jsoncpp's defaults accept comments, trailing commas, duplicate keys and
+  // trailing garbage, none of which are valid JSON (RFC 8259).
+  Json::CharReaderBuilder::strictMode(&builder.settings_);
+  const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+  Json::Value value;
+  std::string error;
+  if (!reader->parse(payload.data(), payload.data() + payload.size(), &value,
+                     &error)) {
+    *listener << "JSON payload cannot be parsed as valid JSON: " << error;
+    return false;
+  }
+
+  testing::StringMatchResultListener inner_listener;
+  if (matcher_.MatchAndExplain(value, &inner_listener)) {
+    *listener << inner_listener.str();
+    return true;
+  }
+  if (inner_listener.str().empty()) {
+    // JSON is readable, so it is quoted and escaped rather than shown in octal.
+    std::string display_payload = payload;
+    TruncateDebugPayload(display_payload);
+    *listener << "Expect: JSON payload "
+              << testing::DescribeMatcher<const Json::Value&>(matcher_)
+              << ", but got: \"" << absl::CEscape(display_payload) << "\"";
+  } else {
+    *listener << inner_listener.str();
+  }
+  return false;
+}
+
+void JsonPayloadMatcher::DescribeInnerTo(std::ostream* os,
+                                         bool negation) const {
+  *os << "JSON payload "
+      << testing::DescribeMatcher<const Json::Value&>(matcher_, negation);
 }
 
 // Implements Yields().  This is the single matcher that reports to the global
@@ -569,17 +698,29 @@ void PrintTo(const TestResult& result, std::ostream* absl_nonnull os) {
   if (result.response().has_protobuf_payload()) {
     std::unique_ptr<Message> decoded = NewMessage(result.type());
     if (decoded->ParseFromString(result.response().protobuf_payload())) {
-      *os << " (decoded: {" << ToShortString(*decoded) << "})";
+      std::string text = ToShortString(*decoded);
+      TruncateDebugPayload(text);
+      *os << " (decoded: {" << text << "})";
     } else {
       *os << " (unparseable)";
     }
   }
 }
 
+testing::Matcher<const YieldedResult&> MakeTextPayloadMatcher(
+    testing::Matcher<absl::string_view> m) {
+  return TextPayloadMatcher(std::move(m));
+}
+
 testing::Matcher<const YieldedResult&> MakeWhenParsedMatcher(
     testing::Matcher<const Message&> m,
     const Descriptor* absl_nullable type_override) {
   return WhenParsedMatcher(std::move(m), type_override);
+}
+
+testing::Matcher<const YieldedResult&> MakeJsonPayloadMatcher(
+    testing::Matcher<const Json::Value&> m) {
+  return JsonPayloadMatcher(std::move(m));
 }
 
 testing::Matcher<const TestResult&> MakeYieldsMatcher(
