@@ -14,6 +14,9 @@
 #include "google/protobuf/io/coded_stream.h"
 
 #include <limits.h>
+#if defined(__linux__) && defined(__LP64__)
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -21,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -1196,6 +1200,283 @@ TEST_F(CodedStreamTest, WriteLargeCord) {
   absl::Cord output_cord = output.Consume();
   EXPECT_EQ(large_cord, output_cord);
 }
+
+class RecordingCordOutputStream final : public ZeroCopyOutputStream {
+ public:
+  explicit RecordingCordOutputStream(int chunk_size = 0)
+      : chunk_size_(chunk_size) {}
+
+  bool Next(void** data, int* size) override {
+    if (chunk_size_ <= 0) return false;
+    size_t old_size = output_.size();
+    output_.resize(old_size + chunk_size_);
+    *data = &output_[old_size];
+    *size = chunk_size_;
+    return true;
+  }
+  void BackUp(int count) override {
+    ++backup_calls_;
+    if (count > 0 && static_cast<size_t>(count) <= output_.size()) {
+      output_.resize(output_.size() - count);
+    }
+  }
+  int64_t ByteCount() const override {
+    return static_cast<int64_t>(output_.size());
+  }
+  bool WriteCord(const absl::Cord& cord) override {
+    ++write_cord_calls_;
+    last_cord_size_ = cord.size();
+    if (chunk_size_ > 0) {
+      for (absl::string_view chunk : cord.Chunks()) {
+        output_.append(chunk.data(), chunk.size());
+      }
+    }
+    return true;
+  }
+
+  int write_cord_calls() const { return write_cord_calls_; }
+  int backup_calls() const { return backup_calls_; }
+  size_t last_cord_size() const { return last_cord_size_; }
+  const std::string& output() const { return output_; }
+
+ private:
+  int chunk_size_;
+  std::string output_;
+  int write_cord_calls_ = 0;
+  int backup_calls_ = 0;
+  size_t last_cord_size_ = 0;
+};
+
+TEST_F(CodedStreamTest, WriteCordArrayModeBounds) {
+  {
+    std::vector<uint8_t> backing(32, 0xaa);
+    EpsCopyOutputStream out(backing.data(), 16, /*deterministic=*/false);
+    absl::Cord exact(std::string(16, 'e'));
+    uint8_t* ptr = out.WriteCord(exact, backing.data());
+    EXPECT_FALSE(out.HadError());
+    EXPECT_EQ(ptr, backing.data() + 16);
+    EXPECT_EQ(std::vector<uint8_t>(backing.begin(), backing.begin() + 16),
+              std::vector<uint8_t>(16, 'e'));
+    EXPECT_EQ(std::vector<uint8_t>(backing.begin() + 16, backing.end()),
+              std::vector<uint8_t>(16, 0xaa));
+
+    // Empty Cord at end succeeds; past end fails.
+    ptr = out.WriteCord(absl::Cord(), ptr);
+    EXPECT_FALSE(out.HadError());
+    EXPECT_EQ(ptr, backing.data() + 16);
+
+    (void)out.WriteCord(absl::Cord(), backing.data() + 17);
+    EXPECT_TRUE(out.HadError());
+  }
+
+  // Exceeding remaining array capacity within kSlopBytes must fail cleanly,
+  // and a subsequent write must short-circuit without advancing ptr.
+  for (size_t bad_size :
+       {size_t{17}, size_t{20}, size_t{16} + EpsCopyOutputStream::kSlopBytes}) {
+    std::vector<uint8_t> buf(16, 0xaa);
+    EpsCopyOutputStream out(buf.data(), static_cast<int>(buf.size()),
+                            /*deterministic=*/false);
+    absl::Cord too_large(std::string(bad_size, 'x'));
+    uint8_t* err_ptr = out.WriteCord(too_large, buf.data());
+    EXPECT_TRUE(out.HadError()) << "bad_size=" << bad_size;
+    EXPECT_EQ(buf, std::vector<uint8_t>(16, 0xaa)) << "bad_size=" << bad_size;
+
+    uint8_t* after_err = out.WriteCord(absl::Cord("a"), err_ptr);
+    EXPECT_TRUE(out.HadError()) << "bad_size=" << bad_size;
+    EXPECT_EQ(after_err, err_ptr) << "bad_size=" << bad_size;
+  }
+}
+
+TEST_F(CodedStreamTest, WriteCordStreamModeInSlopRegion) {
+  // Direct stream buffer (buffer_end_ == nullptr): advance ptr into the slop
+  // region (end_ < ptr <= end_ + kSlopBytes), leaving 10 bytes of slop.
+  {
+    RecordingCordOutputStream output(/*chunk_size=*/24);
+    void* buf = nullptr;
+    int size = 0;
+    ASSERT_TRUE(output.Next(&buf, &size));
+    uint8_t* ptr = nullptr;
+    EpsCopyOutputStream out(buf, size, &output, /*deterministic=*/false, &ptr);
+    ptr = out.WriteRaw("0123456789abcd", 14, ptr);
+    ASSERT_EQ(out.BytesAvailable(ptr), 10);
+
+    // Cord fitting in the remaining slop copies and flushes cleanly.
+    ptr = out.WriteCord(absl::Cord("0123456789"), ptr);
+    EXPECT_EQ(output.write_cord_calls(), 0);
+    ptr = out.Trim(ptr);
+    EXPECT_FALSE(out.HadError());
+    EXPECT_EQ(output.output(), "0123456789abcd0123456789");
+  }
+
+  {
+    RecordingCordOutputStream output(/*chunk_size=*/24);
+    void* buf = nullptr;
+    int size = 0;
+    ASSERT_TRUE(output.Next(&buf, &size));
+    uint8_t* ptr = nullptr;
+    EpsCopyOutputStream out(buf, size, &output, /*deterministic=*/false, &ptr);
+    ptr = out.WriteRaw("0123456789abcd", 14, ptr);
+    ASSERT_EQ(out.BytesAvailable(ptr), 10);
+
+    // Cord exceeding the remaining slop trims and delegates to WriteCord.
+    (void)out.WriteCord(absl::Cord("0123456789A"), ptr);
+    EXPECT_FALSE(out.HadError());
+    EXPECT_EQ(output.write_cord_calls(), 1);
+    EXPECT_EQ(output.last_cord_size(), 11);
+    EXPECT_EQ(output.output(), "0123456789abcd0123456789A");
+  }
+
+  // Patch-buffer stream mode (buffer_end_ != nullptr): advance ptr into the
+  // slop region, leaving 6 bytes of slop.
+  {
+    RecordingCordOutputStream output(/*chunk_size=*/32);
+    uint8_t* ptr = nullptr;
+    EpsCopyOutputStream out(&output, /*deterministic=*/false, &ptr);
+    ptr = out.WriteRaw("0123456789", 10, ptr);
+    ASSERT_EQ(out.BytesAvailable(ptr),
+              static_cast<size_t>(EpsCopyOutputStream::kSlopBytes - 10));
+
+    ptr = out.WriteCord(absl::Cord("abcdef"), ptr);
+    EXPECT_EQ(output.write_cord_calls(), 0);
+    ptr = out.Trim(ptr);
+    EXPECT_FALSE(out.HadError());
+    EXPECT_EQ(output.output(), "0123456789abcdef");
+  }
+
+  {
+    RecordingCordOutputStream output(/*chunk_size=*/32);
+    uint8_t* ptr = nullptr;
+    EpsCopyOutputStream out(&output, /*deterministic=*/false, &ptr);
+    ptr = out.WriteRaw("0123456789", 10, ptr);
+    ASSERT_EQ(out.BytesAvailable(ptr),
+              static_cast<size_t>(EpsCopyOutputStream::kSlopBytes - 10));
+
+    (void)out.WriteCord(absl::Cord("abcdefg"), ptr);
+    EXPECT_FALSE(out.HadError());
+    EXPECT_EQ(output.write_cord_calls(), 1);
+    EXPECT_EQ(output.last_cord_size(), 7);
+    EXPECT_EQ(output.output(), "0123456789abcdefg");
+  }
+}
+
+TEST_F(CodedStreamTest, WriteCordShortCircuitsAfterError) {
+  // Prior error must skip WriteCord and BackUp on the underlying stream.
+  {
+    RecordingCordOutputStream output;
+    {
+      CodedOutputStream coded_output(&output, /*eager_init=*/false);
+      EXPECT_FALSE(coded_output.Skip(-1));
+      EXPECT_TRUE(coded_output.HadError());
+
+      coded_output.WriteCord(absl::Cord(std::string(600, 'a')));
+      coded_output.WriteCord(absl::Cord("a"));
+      EXPECT_TRUE(coded_output.HadError());
+    }
+    EXPECT_EQ(output.write_cord_calls(), 0);
+    EXPECT_EQ(output.backup_calls(), 0);
+    EXPECT_EQ(output.last_cord_size(), 0);
+  }
+
+  // Flush error during Trim inside WriteCord must skip BackUp and WriteCord.
+  {
+    RecordingCordOutputStream output;
+    {
+      CodedOutputStream coded_output(&output, /*eager_init=*/false);
+      coded_output.WriteRaw("abcde", 5);
+      coded_output.WriteCord(absl::Cord(std::string(600, 'b')));
+      EXPECT_TRUE(coded_output.HadError());
+    }
+    EXPECT_EQ(output.write_cord_calls(), 0);
+    EXPECT_EQ(output.backup_calls(), 0);
+    EXPECT_EQ(output.last_cord_size(), 0);
+  }
+
+  // Direct Trim flush failure must skip BackUp and preserve Error()'s buffer.
+  {
+    RecordingCordOutputStream output;
+    uint8_t* ptr = nullptr;
+    EpsCopyOutputStream out(&output, /*deterministic=*/false, &ptr);
+    ptr = out.WriteRaw("abcde", 5, ptr);
+    ptr = out.Trim(ptr);
+    EXPECT_TRUE(out.HadError());
+    EXPECT_EQ(output.backup_calls(), 0);
+    EXPECT_EQ(out.BytesAvailable(ptr),
+              static_cast<size_t>(2 * EpsCopyOutputStream::kSlopBytes));
+  }
+}
+
+TEST_F(CodedStreamTest, WriteCordLargeSizeUnsignedComparison) {
+  if constexpr (sizeof(size_t) < 8) {
+    GTEST_SKIP() << "Requires 64-bit size_t";
+  } else {
+    // Keep each string_view within PTRDIFF_MAX for libc++ hardening.
+    static constexpr char kDummy = 0;
+    constexpr size_t kMaxChunk =
+        static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max());
+    absl::Cord max_chunk = absl::MakeCordFromExternal(
+        absl::string_view(&kDummy, kMaxChunk), [](absl::string_view) {});
+
+    absl::Cord two_to_63 = max_chunk;
+    two_to_63.Append(absl::string_view(&kDummy, 1));
+    ASSERT_EQ(two_to_63.size(), uint64_t{1} << 63);
+
+    absl::Cord max_size = max_chunk;
+    max_size.Append(max_chunk);
+    max_size.Append(absl::string_view(&kDummy, 1));
+    ASSERT_EQ(max_size.size(), std::numeric_limits<size_t>::max());
+
+    for (const absl::Cord& huge_cord : {two_to_63, max_size}) {
+      {
+        RecordingCordOutputStream output;
+        CodedOutputStream coded_output(&output, /*eager_init=*/false);
+        coded_output.WriteCord(huge_cord);
+        EXPECT_FALSE(coded_output.HadError());
+        EXPECT_EQ(output.write_cord_calls(), 1);
+        EXPECT_EQ(output.last_cord_size(), huge_cord.size());
+      }
+
+      {
+        std::vector<uint8_t> small_buf(16, 0xaa);
+        EpsCopyOutputStream out(small_buf.data(),
+                                static_cast<int>(small_buf.size()),
+                                /*deterministic=*/false);
+        (void)out.WriteCord(huge_cord, small_buf.data());
+        EXPECT_TRUE(out.HadError());
+        EXPECT_EQ(small_buf, std::vector<uint8_t>(16, 0xaa));
+      }
+    }
+  }
+}
+
+#if defined(__linux__) && defined(__LP64__) && defined(MAP_NORESERVE)
+struct ScopedMmap {
+  void* ptr;
+  size_t size;
+  explicit ScopedMmap(size_t size)
+      : ptr(mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)),
+        size(size) {}
+  ~ScopedMmap() {
+    if (ptr != MAP_FAILED) munmap(ptr, size);
+  }
+};
+
+TEST_F(CodedStreamTest, WriteCordArrayModeNearIntMax) {
+  ScopedMmap mapping(static_cast<size_t>(INT_MAX));
+  if (mapping.ptr == MAP_FAILED) {
+    GTEST_SKIP() << "mmap failed";
+  }
+
+  auto* buf = static_cast<uint8_t*>(mapping.ptr);
+  for (size_t offset : {size_t{0}, size_t{15}, size_t{16}}) {
+    EpsCopyOutputStream out(buf, INT_MAX, /*deterministic=*/false);
+    uint8_t* ptr = out.WriteCord(absl::Cord("x"), buf + offset);
+    EXPECT_FALSE(out.HadError()) << "offset=" << offset;
+    EXPECT_EQ(ptr, buf + offset + 1) << "offset=" << offset;
+    EXPECT_EQ(buf[offset], 'x') << "offset=" << offset;
+  }
+}
+#endif  // __linux__ && __LP64__ && MAP_NORESERVE
 
 TEST_F(CodedStreamTest, Trim) {
   CordOutputStream cord_output;
